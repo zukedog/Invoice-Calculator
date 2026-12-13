@@ -778,7 +778,7 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
           const ordered = line.fragments.slice().sort((a, b) => a.x - b.x);
           const lineText = ordered.map(fragment => fragment.text.trim()).join(" ").replace(/\s+/g, " ").trim();
           allLineText.push(lineText);
-          documentLines.push({ page: pageNumber, text: lineText });
+          documentLines.push({ page: pageNumber, text: lineText, fragments: ordered });
           const parsed = parseInvoiceLine(ordered, pageNumber);
           if (parsed) {
             parsed.rawText = lineText;
@@ -813,13 +813,7 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
     }
 
     function parseInvoiceLine(fragments, pageNumber) {
-      const hasItemCode = fragments.some(fragment =>
-        fragment.x >= 35 &&
-        fragment.x < 80 &&
-        /^\d{6}$/.test(fragment.text.trim())
-      );
-
-      if (!hasItemCode) return null;
+      if (!isInvoiceRowFragments(fragments)) return null;
 
       const row = { page: pageNumber };
       for (const column of COLUMN_RANGES) {
@@ -954,87 +948,79 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
       }
     }
 
+    function isInvoiceRowFragments(fragments) {
+      // Item codes are usually 6 digits but some (e.g. 89949 MANGO CERT) are shorter.
+      const hasItemCode = fragments.some(fragment =>
+        fragment.x >= 35 &&
+        fragment.x < 80 &&
+        /^\d{4,7}$/.test(fragment.text.trim())
+      );
+      const hasCostUnit = fragments.some(fragment => fragment.x >= 530 && fragment.x < 575);
+      return hasItemCode && hasCostUnit;
+    }
+
     function parseUnfulfilledItems(lines, rows) {
       const rowsByItem = new Map(rows.map(row => [compact(row.item), row]));
       const found = [];
-      let sectionLinesRemaining = 0;
+      let inSection = false;
+      let seenSection = false;
+      let reason = "";
+      let lastPage = 0;
 
-      for (let index = 0; index < lines.length; index += 1) {
-        const line = lines[index];
+      for (const line of lines) {
         const text = cleanSpaces(line.text);
         if (!text) continue;
 
-        if (isUnfulfilledHeading(text)) {
-          sectionLinesRemaining = 30;
+        if (line.page !== lastPage) {
+          inSection = false;
+          lastPage = line.page;
+        }
+
+        // Metcash prints an "Unfulfilled supply" block: a "Reason: ..." line followed by "DESCRIPTION  QTY  UNIT" lines.
+        if (/^(unfulfilled|unsupplied|not\s+supplied|non[-\s]?supply)\b/i.test(text) && text.split(" ").length <= 4) {
+          inSection = true;
+          seenSection = true;
           continue;
         }
 
-        const directReason = extractUnfulfilledReason(text);
-        const itemMatch = text.match(/\b\d{6}\b/);
+        if (!inSection && seenSection && (/^Item\s+Quantity\s+Unit$/i.test(text) || /^Reason\s*:/i.test(text))) {
+          inSection = true;
+        }
+        if (!inSection) continue;
 
-        if (directReason) {
-          const nearbyItem = itemMatch || findNearbyItemCode(lines, index);
-          if (nearbyItem) {
-            addUnfulfilledItem(found, nearbyItem[0], directReason, line.page, text, rowsByItem);
-          }
-        } else if (sectionLinesRemaining > 0 && itemMatch && !looksLikeTableHeading(text)) {
-          const invoiceRow = rowsByItem.get(itemMatch[0]);
-          const reason = inferSectionReason(text, itemMatch[0], invoiceRow);
-          addUnfulfilledItem(found, itemMatch[0], reason, line.page, text, rowsByItem);
+        if (/^(Service fee|Cost of Stock|This invoice|www\.)/i.test(text) || isInvoiceRowFragments(line.fragments || [])) {
+          inSection = false;
+          continue;
         }
 
-        if (sectionLinesRemaining > 0) sectionLinesRemaining -= 1;
+        const reasonMatch = text.match(/^Reason\s*:\s*(.*)$/i);
+        if (reasonMatch) {
+          reason = cleanSpaces(reasonMatch[1]);
+          continue;
+        }
+        if (/^Item\s+Quantity\s+Unit$/i.test(text)) continue;
+
+        const itemMatch = text.match(/^(?:(\d{4,7})\s+)?(.+?)\s+(\d+(?:\.\d+)?)\s+([A-Za-z][A-Za-z0-9\/]*)$/);
+        if (!itemMatch) continue;
+
+        const code = itemMatch[1] || "";
+        const invoiceRow = code ? rowsByItem.get(code) : null;
+        found.push({
+          item: code,
+          description: cleanSpaces(itemMatch[2]) || (invoiceRow ? invoiceRow.description : ""),
+          quantity: itemMatch[3],
+          unit: itemMatch[4].toUpperCase(),
+          reason: reason || "Reason not stated on invoice",
+          page: line.page
+        });
       }
 
       const unique = new Map();
       for (const item of found) {
-        const key = item.item + "|" + item.reason.toLowerCase();
+        const key = [item.item, item.description, item.quantity, item.reason].join("|").toLowerCase();
         if (!unique.has(key)) unique.set(key, item);
       }
       return Array.from(unique.values());
-    }
-
-    function isUnfulfilledHeading(text) {
-      return /\b(?:(?:items?|products?|lines?)\s+(?:not\s+(?:fulfilled|supplied|delivered)|unfulfilled|short\s+supplied)|(?:not\s+(?:fulfilled|supplied|delivered)|unfulfilled)\s+(?:items?|products?|lines?)|non[-\s]?supply)\b/i.test(text);
-    }
-
-    function extractUnfulfilledReason(text) {
-      const match = text.match(/\b(?:out\s+of\s+stock|not\s+(?:fulfilled|supplied|available|delivered)|no\s+stock|nil\s+stock|short\s+supplied|temporarily\s+unavailable|unavailable|discontinued|deleted|cancelled|back\s*ordered?|allocation(?:\s+limit)?|warehouse\s+short|supplier\s+short)\b/i);
-      return match ? cleanSpaces(text.slice(match.index)) : "";
-    }
-
-    function findNearbyItemCode(lines, index) {
-      for (const offset of [-1, 1, -2, 2]) {
-        const candidate = lines[index + offset];
-        if (!candidate || candidate.page !== lines[index].page) continue;
-        const match = cleanSpaces(candidate.text).match(/\b\d{6}\b/);
-        if (match) return match;
-      }
-      return null;
-    }
-
-    function inferSectionReason(text, itemCode, invoiceRow) {
-      let remainder = cleanSpaces(text.replace(itemCode, ""));
-      if (invoiceRow && invoiceRow.description) {
-        const descriptionPattern = new RegExp("^" + escapeRegExp(invoiceRow.description) + "\\s*", "i");
-        remainder = cleanSpaces(remainder.replace(descriptionPattern, ""));
-      }
-      return remainder || "Reason not stated on invoice";
-    }
-
-    function looksLikeTableHeading(text) {
-      return /^(?:item|product|description|reason|page|invoice|quantity|qty)(?:\s|$)/i.test(text);
-    }
-
-    function addUnfulfilledItem(found, itemCode, reason, page, sourceText, rowsByItem) {
-      const invoiceRow = rowsByItem.get(compact(itemCode));
-      found.push({
-        item: compact(itemCode),
-        description: invoiceRow ? invoiceRow.description : "",
-        reason: cleanSpaces(reason) || "Reason not stated on invoice",
-        page,
-        sourceText
-      });
     }
 
     function escapeRegExp(value) {
@@ -1139,8 +1125,8 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
       els.unfulfilledList.innerHTML = items.map(item => {
         const description = item.description || "Description not available";
         return "<li class=\"unfulfilled-item\">" +
-          "<strong>" + escapeHtml(item.item) + "</strong>" +
-          "<span>" + escapeHtml(description) + "</span>" +
+          "<strong>" + escapeHtml([item.quantity, item.unit].filter(Boolean).join(" ") || item.item) + "</strong>" +
+          "<span>" + escapeHtml(description) + (item.item ? " (" + escapeHtml(item.item) + ")" : "") + "</span>" +
           "<span class=\"unfulfilled-reason\"><strong>Reason:</strong> " + escapeHtml(item.reason) + "</span>" +
           "</li>";
       }).join("");
@@ -1182,12 +1168,12 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
       XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(metadataRows), "Summary");
 
       if (state.unfulfilled.length) {
-        const unfulfilledRows = state.unfulfilled.map(item => [item.item, item.description, item.reason, item.page]);
+        const unfulfilledRows = state.unfulfilled.map(item => [item.item, item.description, toNumber(item.quantity), item.unit, item.reason, item.page]);
         const unfulfilledSheet = XLSX.utils.aoa_to_sheet([
-          ["Item", "Item Description", "Reason", "Page"],
+          ["Item", "Item Description", "Quantity", "Unit", "Reason", "Page"],
           ...unfulfilledRows
         ]);
-        unfulfilledSheet["!cols"] = [{ wch: 12 }, { wch: 34 }, { wch: 42 }, { wch: 8 }];
+        unfulfilledSheet["!cols"] = [{ wch: 10 }, { wch: 34 }, { wch: 10 }, { wch: 8 }, { wch: 34 }, { wch: 6 }];
         XLSX.utils.book_append_sheet(workbook, unfulfilledSheet, "Unfulfilled Items");
       }
 
